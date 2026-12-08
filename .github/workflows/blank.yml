@@ -1,0 +1,103 @@
+// Cloudflare Worker: прокси для Bybit
+// Переменные (Settings → Variables): BYBIT_API_KEY, BYBIT_API_SECRET, AUTH_TOKEN
+
+const BYBIT_HOST = "https://api.bybit.com";
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "Content-Type, X-Auth-Token",
+  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+};
+
+async function hmacSha256(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const buf = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function jsonResp(data, status, extra = {}) {
+  return new Response(JSON.stringify(data), {
+    status: status || 200,
+    headers: { ...CORS, "Content-Type": "application/json", ...extra },
+  });
+}
+
+async function signedRequest(env, method, path, query, bodyStr) {
+  const ts = Date.now().toString();
+  const recv = "5000";
+  const qs = query ? new URLSearchParams(query).toString() : "";
+  // Bybit V5 подпись: ts + api_key + recv_window + (query || body)
+  const toSign = ts + env.BYBIT_API_KEY + recv + (method === "GET" ? qs : (bodyStr || ""));
+  const sig = await hmacSha256(env.BYBIT_API_SECRET, toSign);
+  const headers = {
+    "X-BAPI-API-KEY": env.BYBIT_API_KEY,
+    "X-BAPI-TIMESTAMP": ts,
+    "X-BAPI-RECV-WINDOW": recv,
+    "X-BAPI-SIGN": sig,
+    "X-BAPI-SIGN-TYPE": "2",
+    "Content-Type": "application/json",
+  };
+  const url = `${BYBIT_HOST}${path}${qs ? "?" + qs : ""}`;
+  const opts = { method, headers };
+  if (method !== "GET" && bodyStr) opts.body = bodyStr;
+  const r = await fetch(url, opts);
+  const data = await r.json();
+  return { status: r.status, data };
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
+    try {
+      const url = new URL(request.url);
+
+      // Проверка токена доступа (защита от чужих запросов)
+      const auth = request.headers.get("X-Auth-Token");
+      if (env.AUTH_TOKEN && auth !== env.AUTH_TOKEN) {
+        return jsonResp({ error: "unauthorized" }, 401);
+      }
+
+      if (url.pathname === "/ping") {
+        return jsonResp({ ok: true, ts: Date.now() });
+      }
+
+      if (url.pathname === "/balance") {
+        const { status, data } = await signedRequest(
+          env, "GET", "/v5/account/wallet-balance",
+          { accountType: "UNIFIED" }, null
+        );
+        return jsonResp(data, status);
+      }
+
+      if (url.pathname === "/price") {
+        // Публичная цена (без подписи)
+        const sym = url.searchParams.get("symbol") || "BTCUSDT";
+        const r = await fetch(`${BYBIT_HOST}/v5/market/tickers?category=spot&symbol=${sym}`);
+        const data = await r.json();
+        return jsonResp(data, r.status);
+      }
+
+      if (url.pathname === "/order" && request.method === "POST") {
+        const body = await request.json();
+        const payload = JSON.stringify({
+          category: "spot",
+          symbol: body.symbol,
+          side: body.side,           // "Buy" | "Sell"
+          orderType: "Market",
+          qty: String(body.qty),
+        });
+        const { status, data } = await signedRequest(
+          env, "POST", "/v5/order/create", null, payload
+        );
+        return jsonResp(data, status);
+      }
+
+      return jsonResp({ error: "not found" }, 404);
+    } catch (e) {
+      return jsonResp({ error: String(e && e.message || e) }, 500);
+    }
+  },
+};
